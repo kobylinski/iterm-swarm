@@ -2,16 +2,16 @@
 
 An agent skill and a small command that let a coding agent drive **iTerm2**: open tabs of panes,
 start a CLI agent in each, type into a pane, read what it shows, and close it again. Built to wake
-a whole team of Claude Code and Codex agents with one command, one tab per group, and to keep
-talking to them afterwards.
+several CLI agents or processes side by side with one command, and to keep talking to them
+afterwards. It knows nothing about any agent: you bring the commands, it runs the panes.
 
 ```sh
-iterm-swarm tab --pane "Ida=claude 'You are Ida, the Integrator.'" \
-                --pane "Rita=codex 'You are Rita, the Code Reviewer.'"
-iterm-swarm send Ida "Report your status in one line."
-iterm-swarm wait Ida 'status' --timeout 60
-iterm-swarm read Ida --lines 5
-iterm-swarm close Ida Rita
+iterm-swarm tab --pane "server=cd ~/app && npm run dev" \
+                --pane "reviewer=cd ~/app && claude 'Review the open diff.'"
+iterm-swarm wait server 'ready' --timeout 60
+iterm-swarm send reviewer "Summarise your findings in three lines."
+iterm-swarm read reviewer --lines 5
+iterm-swarm close server reviewer
 ```
 
 macOS with iTerm2 and `python3` only. No dependencies: the command is one Python file over

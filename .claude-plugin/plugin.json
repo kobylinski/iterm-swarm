@@ -1,7 +1,7 @@
 {
   "name": "iterm-swarm",
   "description": "Drive iTerm2 from the agent: open tabs of tagged panes, start CLI agents side by side, type into a pane, read and wait on its screen, close it.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": {
     "name": "Marek Kobylinski"
   },

@@ -4,7 +4,7 @@ description: >-
   Drive iTerm2 panes from the agent: list windows, tabs and panes; open a tab of up to eight
   tagged panes each running a command; split a pane into an existing tab; type into a pane,
   press keys, read its screen, wait for output, and close panes. Use when the user wants several
-  CLI agents or processes started side by side in iTerm ("spawn the team in tabs", "open a pane
+  CLI agents or processes started side by side in iTerm ("open these in tabs", "open a pane
   next to X", "start these agents in iTerm"), wants to send input to or read output from another
   iTerm pane, or asks what is running in their iTerm windows. macOS with iTerm2 only.
 ---
@@ -65,15 +65,20 @@ side by side first gives slivers, so both commands look at the shape before the 
 - `read` prints the visible screen text; `wait` polls it until the regex matches (multi-line:
   `^` and `$` match at each line).
 
-## Spawning agents
+## Starting programs in panes
 
-Start each agent with `tab` or `split`, giving its launch command and first prompt in CMD:
+This tool knows no agent, team or project: the caller brings each pane's command. Start each
+program with `tab` or `split`, giving its whole launch command (and an agent's first prompt) in
+CMD:
 
 ```sh
-iterm-swarm tab --pane "Ida=claude --model opus 'You are Ida, the Integrator.'" \
-                --pane "Rita=codex 'You are Rita, the Code Reviewer.'"
-iterm-swarm split Ida --tag Wanda --run "claude 'You are Wanda, the Whip.'"
+iterm-swarm tab --pane "server=cd ~/app && npm run dev" \
+                --pane "reviewer=cd ~/app && claude 'Review the open diff.'"
+iterm-swarm split reviewer --tag tests --run "cd ~/app && npm test -- --watch"
 ```
+
+A project that starts a fixed set of agents keeps that list, their commands and prompts in its
+own script, and calls this tool for the panes.
 
 - A launch line longer than 900 bytes is written to a script file and sourced in the pane, because
   a terminal line holds at most 1024 bytes and longer input is cut off silently, leaving the shell
@@ -81,8 +86,6 @@ iterm-swarm split Ida --tag Wanda --run "claude 'You are Wanda, the Whip.'"
 - A CLI that stops at a startup confirmation (a trust or warning screen) waits for Enter:
   `wait <pane> '<text of the prompt>'` then `key <pane> enter`. Press it only after reading the
   screen shows that prompt.
-- To reopen an agent's earlier session, launch it with its resume flag
-  (`claude --resume <id>`, `codex resume <id>`) and the same tag.
 
 ## Rules
 
