@@ -1,0 +1,11 @@
+{
+  "name": "iterm-swarm",
+  "owner": { "name": "Marek Kobylinski" },
+  "plugins": [
+    {
+      "name": "iterm-swarm",
+      "source": "./",
+      "description": "Drive iTerm2 from the agent: open tabs of tagged panes, start CLI agents side by side, type into a pane, read and wait on its screen, close it."
+    }
+  ]
+}

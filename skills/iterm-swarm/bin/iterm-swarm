@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""iterm-swarm: a small facade over iTerm2's AppleScript for running many CLI agents side by side.
+
+Panes are addressed by a TARGET:
+  <UUID>           the pane's unique id (as `list` prints it, or the tail of $ITERM_SESSION_ID)
+  self             the pane this command runs in
+  <name>           a pane tagged <name> (the iTerm variable user.swarm_tag), else a pane whose
+                   title contains <name>; an ambiguous name is refused
+
+Commands:
+  list [--json]                                   every window, tab and pane
+  tab [--window current|new|<id>] --pane NAME=CMD ...   open a tab of 1-8 panes, each tagged and running CMD
+  split TARGET [--horizontal] [--tag NAME] [--run CMD]  add a pane beside TARGET, in its tab
+  tag TARGET NAME                                 tag a pane
+  send TARGET TEXT [--no-enter]                   type TEXT, then press Enter as a separate keystroke
+  key TARGET enter|ctrl-c|ctrl-d|escape|tab       press one key
+  read TARGET [--lines N]                         print the pane's screen text
+  wait TARGET REGEX [--timeout S]                 wait until the screen matches REGEX
+  focus TARGET                                    bring the pane's tab forward and select the pane
+  close TARGET...                                 close panes (by id; never by position)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+
+TAG_VARIABLE = "user.swarm_tag"
+SEP = "\x1f"
+# A terminal in canonical mode takes at most 1024 bytes per typed line (MAX_CANON).
+# Longer commands are written to a script file and the pane runs that file instead.
+LINE_LIMIT = 900
+
+
+class SwarmError(Exception):
+    pass
+
+
+def osascript(script: str, *args: str) -> str:
+    result = subprocess.run(["osascript", "-", *args], input=script, text=True, capture_output=True)
+    if result.returncode:
+        raise SwarmError(result.stderr.strip() or "osascript failed")
+    return result.stdout.rstrip("\n")
+
+
+# ------------------------------------------------------------------ discovery
+
+
+@dataclass
+class Pane:
+    window: int
+    tab: int
+    id: str
+    tty: str
+    tag: str
+    title: str
+
+
+LIST_SCRIPT = f'''
+on run argv
+  set sep to (ASCII character 31)
+  set out to ""
+  tell application "iTerm"
+    repeat with w in windows
+      set i to 0
+      repeat with t in tabs of w
+        set i to i + 1
+        repeat with s in sessions of t
+          set tagValue to ""
+          try
+            set tagValue to (variable of s named "{TAG_VARIABLE}")
+          end try
+          if tagValue is missing value then set tagValue to ""
+          set out to out & (id of w) & sep & i & sep & (unique id of s) & sep & (tty of s) & sep & tagValue & sep & (name of s) & linefeed
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return out
+end run
+'''
+
+
+def panes() -> list[Pane]:
+    for attempt in range(3):
+        try:
+            output = osascript(LIST_SCRIPT)
+            break
+        except SwarmError:
+            # windows and tabs closing mid-walk shift iTerm's indexes; read again
+            if attempt == 2:
+                raise
+            time.sleep(0.5)
+    rows = []
+    for line in output.splitlines():
+        parts = line.split(SEP)
+        if len(parts) == 6:
+            rows.append(Pane(int(parts[0]), int(parts[1]), parts[2], parts[3], parts[4], parts[5]))
+    return rows
+
+
+def own_id() -> str:
+    value = os.environ.get("ITERM_SESSION_ID", "")
+    if not value:
+        raise SwarmError("not running inside iTerm2 ($ITERM_SESSION_ID is unset)")
+    return value.split(":")[-1]
+
+
+def resolve(target: str) -> Pane:
+    all_panes = panes()
+    if target == "self":
+        target = own_id()
+    by_id = [p for p in all_panes if p.id == target]
+    if by_id:
+        return by_id[0]
+    tagged = [p for p in all_panes if p.tag == target]
+    if len(tagged) == 1:
+        return tagged[0]
+    if len(tagged) > 1:
+        raise SwarmError(f"{len(tagged)} panes are tagged {target!r}: " + ", ".join(p.id for p in tagged))
+    titled = [p for p in all_panes if target in p.title]
+    if len(titled) == 1:
+        return titled[0]
+    if len(titled) > 1:
+        raise SwarmError(f"{len(titled)} pane titles contain {target!r}; use an id or a tag: "
+                         + ", ".join(f"{p.id} ({p.title})" for p in titled))
+    raise SwarmError(f"no pane with id, tag or title {target!r}")
+
+
+# ------------------------------------------------------------------ pane operations
+
+FIND = '''
+on run argv
+  set targetId to item 1 of argv
+  tell application "iTerm"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if (unique id of s as text) is targetId then
+{body}
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  error "pane " & targetId & " not found"
+end run
+'''
+
+
+def on_pane(pane_id: str, body: str, *args: str) -> str:
+    return osascript(FIND.format(body=body), pane_id, *args)
+
+
+def runnable(command: str) -> str:
+    """A line short enough to type; a long command goes into a script file that the pane runs."""
+    if len(command.encode()) <= LINE_LIMIT:
+        return command
+    folder = os.path.join(tempfile.gettempdir(), "iterm-swarm")
+    os.makedirs(folder, exist_ok=True)
+    handle, path = tempfile.mkstemp(prefix="run-", suffix=".sh", dir=folder)
+    with os.fdopen(handle, "w") as script:
+        script.write(command + "\n")
+    return f". {path}"  # sourced: runs as if typed, and the pane keeps its shell
+
+
+def tag_pane(pane_id: str, name: str) -> None:
+    on_pane(pane_id, f'''            tell s to set variable named "{TAG_VARIABLE}" to (item 2 of argv)
+            tell s to set name to (item 2 of argv)
+            return "ok"''', name)
+
+
+def type_text(pane_id: str, text: str, enter: bool) -> None:
+    on_pane(pane_id, '''            tell s to write text (item 2 of argv) newline NO
+            return "ok"''', text)
+    if enter:
+        # Agent TUIs read fast typing as a paste and keep a trailing newline inside it,
+        # so Enter goes as its own keystroke after a pause.
+        time.sleep(0.4)
+        press(pane_id, "enter")
+
+
+KEYS = {"enter": None, "ctrl-c": 3, "ctrl-d": 4, "escape": 27, "tab": 9}
+
+
+def press(pane_id: str, key: str) -> None:
+    if key not in KEYS:
+        raise SwarmError(f"unknown key {key!r}; one of {', '.join(KEYS)}")
+    code = KEYS[key]
+    text = '""' if code is None else f"(ASCII character {code})"
+    newline = "YES" if code is None else "NO"
+    on_pane(pane_id, f'''            tell s to write text {text} newline {newline}
+            return "ok"''')
+
+
+def screen(pane_id: str) -> str:
+    text = on_pane(pane_id, '''            return text of s''')
+    return "\n".join(line.rstrip() for line in text.splitlines()).rstrip("\n")
+
+
+def split(pane_id: str, horizontal: bool) -> str:
+    direction = "horizontally" if horizontal else "vertically"
+    return on_pane(pane_id, f'''            tell s to set newPane to (split {direction} with default profile)
+            return (unique id of newPane as text)''')
+
+
+def open_tab(window: str, specs: list[tuple[str, str]]) -> list[str]:
+    """Open one tab with 1-8 panes: up to four columns, a second row under the first columns."""
+    n = len(specs)
+    if not 1 <= n <= 8:
+        raise SwarmError("a tab holds one to eight panes")
+    if window == "new":
+        head = "set targetWindow to (create window with default profile)\nset c1 to current session of current tab of targetWindow"
+    else:
+        if window == "current":
+            try:
+                anchor = own_id()
+            except SwarmError:
+                anchor = ""
+            locate = f'''
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if (unique id of s as text) is "{anchor}" then set targetWindow to w
+        end repeat
+      end repeat
+    end repeat''' if anchor else ""
+        else:
+            locate = f"\n    set targetWindow to (first window whose id is {int(window)})"
+        head = ("set targetWindow to missing value" + locate
+                + "\n    if targetWindow is missing value then set targetWindow to current window"
+                + "\n    tell targetWindow to set newTab to (create tab with default profile)"
+                + "\n    set c1 to current session of newTab")
+    cols = n if n <= 2 else (n + 1) // 2
+    lines = [head]
+    for i in range(2, cols + 1):
+        lines.append(f"tell c{i - 1} to set c{i} to (split vertically with default profile)")
+    names = [f"c{i}" for i in range(1, cols + 1)]
+    for j in range(1, n - cols + 1):
+        lines.append(f"tell c{j} to set r{j} to (split horizontally with default profile)")
+        names.append(f"r{j}")
+    lines.append('set out to ""')
+    for k, var in enumerate(names, start=1):
+        lines.append(f'set out to out & (unique id of {var} as text) & linefeed')
+    script = "on run argv\n  tell application \"iTerm\"\n    " + "\n    ".join(lines) + "\n    return out\n  end tell\nend run"
+    ids = osascript(script).split()
+    for pane_id, (name, command) in zip(ids, specs):
+        tag_pane(pane_id, name)
+        if command:
+            type_text(pane_id, runnable(command), enter=True)
+    return ids
+
+
+# ------------------------------------------------------------------ CLI
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="iterm-swarm", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("list", help="every window, tab and pane")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("tab", help="open a tab of 1-8 tagged panes")
+    p.add_argument("--window", default="current", help="current (default), new, or a window id")
+    p.add_argument("--pane", action="append", required=True, metavar="NAME=CMD",
+                   help="one pane: its tag and the command to run (CMD may be empty)")
+
+    p = sub.add_parser("split", help="add a pane beside TARGET")
+    p.add_argument("target")
+    p.add_argument("--horizontal", action="store_true", help="below instead of beside")
+    p.add_argument("--tag")
+    p.add_argument("--run", metavar="CMD")
+
+    p = sub.add_parser("tag", help="tag a pane")
+    p.add_argument("target")
+    p.add_argument("name")
+
+    p = sub.add_parser("send", help="type text into a pane, then press Enter")
+    p.add_argument("target")
+    p.add_argument("text")
+    p.add_argument("--no-enter", action="store_true")
+
+    p = sub.add_parser("key", help="press one key in a pane")
+    p.add_argument("target")
+    p.add_argument("key", choices=list(KEYS))
+
+    p = sub.add_parser("read", help="print a pane's screen text")
+    p.add_argument("target")
+    p.add_argument("--lines", type=int, default=0, help="only the last N non-empty lines")
+
+    p = sub.add_parser("wait", help="wait until a pane's screen matches REGEX")
+    p.add_argument("target")
+    p.add_argument("pattern")
+    p.add_argument("--timeout", type=float, default=60)
+
+    p = sub.add_parser("focus", help="bring a pane forward")
+    p.add_argument("target")
+
+    p = sub.add_parser("close", help="close panes")
+    p.add_argument("targets", nargs="+")
+
+    args = parser.parse_args()
+    try:
+        if args.cmd == "list":
+            rows = panes()
+            if args.json:
+                print(json.dumps([asdict(r) for r in rows], indent=2))
+            else:
+                for r in rows:
+                    print(f"w{r.window} t{r.tab}  {r.id}  {r.tty:<12} {r.tag or '-':<12} {r.title}")
+        elif args.cmd == "tab":
+            specs = []
+            for spec in args.pane:
+                name, _, command = spec.partition("=")
+                specs.append((name.strip(), command))
+            for pane_id, (name, _) in zip(open_tab(args.window, specs), specs):
+                print(f"{pane_id}  {name}")
+        elif args.cmd == "split":
+            anchor = resolve(args.target)
+            new_id = split(anchor.id, args.horizontal)
+            if args.tag:
+                tag_pane(new_id, args.tag)
+            if args.run:
+                type_text(new_id, runnable(args.run), enter=True)
+            print(new_id)
+        elif args.cmd == "tag":
+            tag_pane(resolve(args.target).id, args.name)
+        elif args.cmd == "send":
+            type_text(resolve(args.target).id, args.text, enter=not args.no_enter)
+        elif args.cmd == "key":
+            press(resolve(args.target).id, args.key)
+        elif args.cmd == "read":
+            text = screen(resolve(args.target).id)
+            if args.lines:
+                text = "\n".join([l for l in text.splitlines() if l.strip()][-args.lines:])
+            print(text)
+        elif args.cmd == "wait":
+            pane = resolve(args.target)
+            pattern = re.compile(args.pattern, re.MULTILINE)
+            deadline = time.monotonic() + args.timeout
+            while True:
+                if pattern.search(screen(pane.id)):
+                    print("matched")
+                    break
+                if time.monotonic() > deadline:
+                    print("timed out", file=sys.stderr)
+                    return 2
+                time.sleep(1)
+        elif args.cmd == "focus":
+            on_pane(resolve(args.target).id, '''            select w
+            tell t to select
+            tell s to select
+            return "ok"''')
+        elif args.cmd == "close":
+            ids = [resolve(t).id for t in args.targets]
+            for pane_id in ids:
+                on_pane(pane_id, '''            close s
+            return "ok"''')
+            print(f"closed {len(ids)}")
+    except SwarmError as error:
+        print(f"iterm-swarm: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

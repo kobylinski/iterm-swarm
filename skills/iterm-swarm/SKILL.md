@@ -1,0 +1,85 @@
+---
+name: iterm-swarm
+description: >-
+  Drive iTerm2 panes from the agent: list windows, tabs and panes; open a tab of up to eight
+  tagged panes each running a command; split a pane into an existing tab; type into a pane,
+  press keys, read its screen, wait for output, and close panes. Use when the user wants several
+  CLI agents or processes started side by side in iTerm ("spawn the team in tabs", "open a pane
+  next to X", "start these agents in iTerm"), wants to send input to or read output from another
+  iTerm pane, or asks what is running in their iTerm windows. macOS with iTerm2 only.
+---
+
+# iterm-swarm
+
+`bin/iterm-swarm` (next to this file) is a facade over iTerm2's AppleScript. Run it with its
+full path from this skill's base directory. It needs macOS, iTerm2 and `python3`; the first call
+makes macOS ask once to let the terminal control iTerm.
+
+## Addressing panes
+
+Every command takes a TARGET:
+
+| TARGET | Means |
+|---|---|
+| a UUID | the pane's unique id, as `list` prints it |
+| `self` | the pane this command runs in (`$ITERM_SESSION_ID`) |
+| a name | the pane tagged with it (iTerm variable `user.swarm_tag`), else the one pane whose title contains it |
+
+An ambiguous name is refused with the candidates; use the id then. Tag every pane you create, and
+address your own panes by tag. Titles change as programs run; tags and ids do not.
+
+## Commands
+
+```sh
+iterm-swarm list [--json]                                   # window, tab, pane id, tty, tag, title
+iterm-swarm tab [--window current|new|<id>] --pane NAME=CMD [--pane NAME=CMD ...]
+iterm-swarm split TARGET [--horizontal] [--tag NAME] [--run CMD]
+iterm-swarm tag TARGET NAME
+iterm-swarm send TARGET TEXT [--no-enter]
+iterm-swarm key TARGET enter|ctrl-c|ctrl-d|escape|tab
+iterm-swarm read TARGET [--lines N]
+iterm-swarm wait TARGET REGEX [--timeout S]                 # exit 2 on timeout
+iterm-swarm focus TARGET
+iterm-swarm close TARGET [TARGET ...]
+```
+
+- `tab` opens one tab with one to eight panes: up to four columns, a second row below the first
+  ones. `--window current` (default) is the window this command runs in; `new` opens a window.
+  It prints each new pane's id and tag.
+- `split` adds one pane beside TARGET (below with `--horizontal`), in TARGET's tab, and prints
+  its id.
+- `send` types TEXT, waits a moment, then presses Enter as a separate keystroke. Agent TUIs
+  (Claude Code, Codex) read fast typing as a paste and keep a newline inside it, so text and
+  Enter must be two events. `--no-enter` only types.
+- `read` prints the visible screen text; `wait` polls it until the regex matches (multi-line:
+  `^` and `$` match at each line).
+
+## Spawning agents
+
+Start each agent with `tab` or `split`, giving its launch command and first prompt in CMD:
+
+```sh
+iterm-swarm tab --pane "Ida=claude --model opus 'You are Ida, the Integrator.'" \
+                --pane "Rita=codex 'You are Rita, the Code Reviewer.'"
+iterm-swarm split Ida --tag Wanda --run "claude 'You are Wanda, the Whip.'"
+```
+
+- A launch line longer than 900 bytes is written to a script file and sourced in the pane, because
+  a terminal line holds at most 1024 bytes and longer input is cut off silently, leaving the shell
+  waiting for a closing quote.
+- A CLI that stops at a startup confirmation (a trust or warning screen) waits for Enter:
+  `wait <pane> '<text of the prompt>'` then `key <pane> enter`. Press it only after reading the
+  screen shows that prompt.
+- To reopen an agent's earlier session, launch it with its resume flag
+  (`claude --resume <id>`, `codex resume <id>`) and the same tag.
+
+## Rules
+
+- **Look before you act.** `list` first; act only on panes you created or the user named.
+- **Typing into someone's pane is acting as them.** Text sent to an agent's pane becomes its next
+  prompt and starts a turn. Do it only when the user asks for that pane.
+- **Close by id or tag, never by position.** Tab and window indexes shift as tabs close; a loop
+  over positions closes the wrong panes.
+- **Do not test AppleScript with `osascript -e`.** It runs the script. Compile-check with
+  `osacompile -o /dev/null file.applescript`.
+- Panes this tool opens run a login shell in the user's home directory; put `cd <dir> &&` in CMD.
