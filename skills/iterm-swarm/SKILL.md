@@ -85,7 +85,15 @@ own script, and calls this tool for the panes.
   waiting for a closing quote.
 - A CLI that stops at a startup confirmation (a trust or warning screen) waits for Enter:
   `wait <pane> '<text of the prompt>'` then `key <pane> enter`. Press it only after reading the
-  screen shows that prompt.
+  screen shows that prompt. Run from inside the pane itself, in the background before the CLI
+  starts: `((iterm-swarm wait self '<pattern>' && iterm-swarm key self enter) >/dev/null 2>&1 &); <cli>`.
+
+## A pattern can match the command that was typed
+
+The typed command line is on the screen too, and it wraps, so any word in it can also land at
+the start of a line. A `wait` for text the command contains matches at once. Write the pattern
+so the command cannot match it: a bracket (`developmen[t]` matches "development", but not its own
+spelling), or output the command computes (`echo DONE-$((1+1))`, then wait for `^DONE-2$`).
 
 ## Rules
 
