@@ -1,9 +1,10 @@
 ---
 name: iterm-swarm
 description: >-
-  Drive iTerm2 panes from the agent: list windows, tabs and panes; open a tab of up to eight
-  tagged panes each running a command; split a pane into an existing tab; type into a pane,
-  press keys, read its screen, wait for output, and close panes. Use when the user wants several
+  Drive iTerm2 panes from the agent: map the window's tabs and panes with their sizes and free
+  room; open a tab of up to eight tagged panes each running a command; split a pane into an
+  existing tab; colour a tab; type into a pane, press keys, read its screen, wait for output,
+  and close panes. Use when the user wants several
   CLI agents or processes started side by side in iTerm ("open these in tabs", "open a pane
   next to X", "start these agents in iTerm"), wants to send input to or read output from another
   iTerm pane, or asks what is running in their iTerm windows. macOS with iTerm2 only.
@@ -11,9 +12,40 @@ description: >-
 
 # iterm-swarm
 
-`bin/iterm-swarm` (next to this file) is a facade over iTerm2's AppleScript. Run it with its
-full path from this skill's base directory. It needs macOS, iTerm2 and `python3`; the first call
-makes macOS ask once to let the terminal control iTerm.
+`bin/iterm-swarm` (next to this file) is a facade over iTerm2. Run it with its full path from
+this skill's base directory. It needs macOS, iTerm2 and `python3`; the first call makes macOS ask
+once to let the terminal control iTerm. `map` also uses iTerm's Python API (on by default in
+recent iTerm; Settings > General > Magic) and the `iterm2` package, which it fetches through
+`uv` when it is not installed.
+
+## Scope: the window you are in
+
+Every command works in the iTerm window it runs from (iTerm's front window when run outside
+iTerm): `map` and `list` show it, names resolve in it, `tab` opens there. Add `--all` to reach
+every window. A pane id works anywhere. A name found only in another window is refused with a
+hint to add `--all`, so you never act on a pane in someone else's window by accident.
+
+## See the space first: `map`
+
+```
+w76141 · this window · 1200x1884 px, portrait · 2 tab(s)
+t1 2/8 shown               t2 2/8
++----------------------+   +-----------+----------+
+|1*                    |   |1 Ida      |2 probe   |
+|                      |   |           |          |
++----------------------+   |           |          |
+|2                     |   |           |          |
++----------------------+   +-----------+----------+
+
+t1 1  826D564B  148x79   -          ◐ build watcher          you are here; most room, split below: 2 x 148x39
+t1 2  023CCA29  148x27   -          ~/src (-zsh)
+t1    6 more pane(s) fit
+```
+
+Each tab is drawn to scale: pane number, `*` for your own pane, its tag. Below: every pane's id,
+columns x rows, tag and title; the pane with the most room and what splitting it would give; how
+many more panes fit (eight per tab). `--json` gives the frames in pixels; `--width N` sizes the
+drawing. Run `map` before placing panes, and again after, to check the result.
 
 ## Addressing panes
 
@@ -31,9 +63,11 @@ address your own panes by tag. Titles change as programs run; tags and ids do no
 ## Commands
 
 ```sh
-iterm-swarm list [--json]                                   # window, tab, pane id, tty, tag, title
-iterm-swarm tab [--window current|new|<id>] [--layout auto|wide|tall] --pane NAME=CMD [--pane NAME=CMD ...]
+iterm-swarm map [--all] [--json] [--width N]                # tabs drawn to scale, sizes, free room
+iterm-swarm list [--all] [--json]                           # window, tab, pane id, size, tty, tag, title
+iterm-swarm tab [--window current|new|<id>] [--layout auto|wide|tall] [--color C] --pane NAME=CMD [--pane NAME=CMD ...]
 iterm-swarm split TARGET [--beside|--below] [--tag NAME] [--run CMD]
+iterm-swarm color TARGET red|orange|yellow|green|teal|blue|purple|pink|gray|#rrggbb|reset [--pane]
 iterm-swarm tag TARGET NAME
 iterm-swarm send TARGET TEXT [--no-enter]
 iterm-swarm key TARGET enter|ctrl-c|ctrl-d|escape|tab
@@ -43,9 +77,15 @@ iterm-swarm focus TARGET
 iterm-swarm close TARGET [TARGET ...]
 ```
 
+Every command that takes a TARGET also takes `--all`.
+
 - `tab` opens one tab with one to eight panes. `--window current` (default) is the window this
   command runs in; `new` opens a window. It prints each new pane's id and tag.
-- `split` adds one pane next to TARGET, in TARGET's tab, and prints its id.
+- `split` adds one pane next to TARGET, in TARGET's tab, and prints its id. It refuses when the
+  tab already holds eight panes: open a new tab.
+- `color` colours TARGET's tab: iTerm keeps the colour per pane and shows the active pane's, so
+  every pane in the tab gets it (`--pane` for one). It writes iTerm's colour escape to the
+  pane's terminal device, so nothing is typed into the pane. `tab --color` colours a new tab.
 
 ## Layout follows the shape of the space
 

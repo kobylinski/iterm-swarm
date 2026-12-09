@@ -14,15 +14,16 @@ iterm-swarm read reviewer --lines 5
 iterm-swarm close server reviewer
 ```
 
-macOS with iTerm2 and `python3` only. No dependencies: the command is one Python file over
-`osascript`.
+macOS with iTerm2 and `python3` only. The command is one Python file over `osascript`; `map`
+also reads iTerm's Python API through the `iterm2` package, fetched by `uv` if it is missing.
 
 ## What it does
 
 | Command | |
 |---|---|
-| `list [--json]` | every window, tab and pane: id, tty, tag, title |
-| `tab [--layout auto\|wide\|tall] --pane NAME=CMD ...` | one tab of 1–8 tagged panes, each running CMD |
+| `map [--all] [--json]` | the window's tabs drawn to scale: panes, sizes, which has room, how many more fit |
+| `list [--all] [--json]` | windows, tabs and panes as rows: id, size, tty, tag, title |
+| `tab [--layout auto\|wide\|tall] [--color C] --pane NAME=CMD ...` | one tab of 1–8 tagged panes, each running CMD |
 | `split TARGET [--beside\|--below] [--tag N] [--run CMD]` | a new pane next to TARGET, in its tab |
 | `tag TARGET NAME` | tag a pane (iTerm variable `user.swarm_tag`) |
 | `send TARGET TEXT [--no-enter]` | type, then press Enter as its own keystroke |
@@ -30,9 +31,12 @@ macOS with iTerm2 and `python3` only. No dependencies: the command is one Python
 | `read TARGET [--lines N]` | the pane's screen text |
 | `wait TARGET REGEX [--timeout S]` | until the screen matches |
 | `focus TARGET` | bring the pane forward |
+| `color TARGET COLOR\|reset [--pane]` | colour TARGET's tab |
 | `close TARGET ...` | close panes |
 
-A TARGET is a pane id, `self`, or a tag (falling back to a unique title match).
+A TARGET is a pane id, `self`, or a tag (falling back to a unique title match). Everything works
+in the window the command runs from; `--all` reaches every window. A tab holds at most eight
+panes.
 
 ## Things it handles for you
 

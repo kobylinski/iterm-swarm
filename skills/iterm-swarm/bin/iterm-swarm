@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""iterm-swarm: a small facade over iTerm2's AppleScript for running many CLI agents side by side.
+"""iterm-swarm: a small facade over iTerm2 for running many CLI programs side by side.
+
+Scope: every command works in the iTerm window it is run from (iTerm's front window when run
+outside iTerm). --all widens a command to every window. A pane id always works anywhere.
 
 Panes are addressed by a TARGET:
   <UUID>           the pane's unique id (as `list` prints it, or the tail of $ITERM_SESSION_ID)
@@ -8,21 +11,23 @@ Panes are addressed by a TARGET:
                    title contains <name>; an ambiguous name is refused
 
 Commands:
-  list [--json]                                   every window, tab and pane
-  tab [--window current|new|<id>] [--layout auto|wide|tall] --pane NAME=CMD ...
+  map [--all] [--json] [--width N]                draw the window's tabs and panes, with sizes and room
+  list [--all] [--json]                           windows, tabs and panes as rows
+  tab [--window current|new|<id>] [--layout auto|wide|tall] [--color C] --pane NAME=CMD ...
                                                   open a tab of 1-8 panes, each tagged and running CMD
-  split TARGET [--beside|--below] [--tag NAME] [--run CMD]  add a pane next to TARGET, in its tab
-
-Layout follows the shape of the space: a tall window (a rotated screen) stacks panes first and
-adds a second column after; a wide one makes columns first. `split` cuts the target pane across
-its longer side unless told --beside or --below.
+  split TARGET [--beside|--below] [--tag NAME] [--run CMD]   add a pane next to TARGET, in its tab
+  color TARGET COLOR|reset [--pane]               colour TARGET's tab (every pane in it), or one pane
   tag TARGET NAME                                 tag a pane
   send TARGET TEXT [--no-enter]                   type TEXT, then press Enter as a separate keystroke
   key TARGET enter|ctrl-c|ctrl-d|escape|tab       press one key
   read TARGET [--lines N]                         print the pane's screen text
   wait TARGET REGEX [--timeout S]                 wait until the screen matches REGEX
   focus TARGET                                    bring the pane's tab forward and select the pane
-  close TARGET...                                 close panes (by id; never by position)
+  close TARGET...                                 close panes (by id or tag; never by position)
+
+A tab holds at most eight panes. Layout follows the shape of the space: a tall window (a rotated
+screen) stacks panes first and adds a second column after; a wide one makes columns first.
+`split` cuts the target pane across its longer side unless told --beside or --below.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,6 +51,13 @@ LINE_LIMIT = 900
 # A terminal cell is about twice as tall as it is wide: a pane of C columns and R rows is wide
 # when C >= CELL_ASPECT * R.
 CELL_ASPECT = 2.0
+MAX_PANES = 8
+
+COLORS = {
+    "red": (220, 60, 60), "orange": (230, 130, 40), "yellow": (220, 190, 40),
+    "green": (50, 160, 90), "teal": (40, 150, 150), "blue": (60, 100, 210),
+    "purple": (140, 80, 200), "pink": (220, 90, 160), "gray": (120, 120, 120),
+}
 
 
 class SwarmError(Exception):
@@ -69,6 +82,8 @@ class Pane:
     tty: str
     tag: str
     title: str
+    columns: int = 0
+    rows: int = 0
 
 
 LIST_SCRIPT = f'''
@@ -86,7 +101,7 @@ on run argv
             set tagValue to (variable of s named "{TAG_VARIABLE}")
           end try
           if tagValue is missing value then set tagValue to ""
-          set out to out & (id of w) & sep & i & sep & (unique id of s) & sep & (tty of s) & sep & tagValue & sep & (name of s) & linefeed
+          set out to out & (id of w) & sep & i & sep & (unique id of s) & sep & (tty of s) & sep & tagValue & sep & (name of s) & sep & (columns of s) & sep & (rows of s) & linefeed
         end repeat
       end repeat
     end repeat
@@ -109,8 +124,9 @@ def panes() -> list[Pane]:
     rows = []
     for line in output.splitlines():
         parts = line.split(SEP)
-        if len(parts) == 6:
-            rows.append(Pane(int(parts[0]), int(parts[1]), parts[2], parts[3], parts[4], parts[5]))
+        if len(parts) == 8:
+            rows.append(Pane(int(parts[0]), int(parts[1]), parts[2], parts[3], parts[4], parts[5],
+                             int(parts[6]), int(parts[7])))
     return rows
 
 
@@ -121,25 +137,74 @@ def own_id() -> str:
     return value.split(":")[-1]
 
 
-def resolve(target: str) -> Pane:
+def home_window(all_panes: list[Pane]) -> int:
+    """The window this command runs in; iTerm's front window when run outside iTerm."""
+    me = os.environ.get("ITERM_SESSION_ID", "").split(":")[-1]
+    for p in all_panes:
+        if p.id == me:
+            return p.window
+    return int(osascript('tell application "iTerm" to return id of current window'))
+
+
+def in_scope(all_panes: list[Pane], everywhere: bool) -> list[Pane]:
+    if everywhere:
+        return all_panes
+    home = home_window(all_panes)
+    return [p for p in all_panes if p.window == home]
+
+
+def resolve(target: str, everywhere: bool = False) -> Pane:
     all_panes = panes()
     if target == "self":
         target = own_id()
     by_id = [p for p in all_panes if p.id == target]
     if by_id:
         return by_id[0]
-    tagged = [p for p in all_panes if p.tag == target]
+    scope = in_scope(all_panes, everywhere)
+    tagged = [p for p in scope if p.tag == target]
     if len(tagged) == 1:
         return tagged[0]
     if len(tagged) > 1:
         raise SwarmError(f"{len(tagged)} panes are tagged {target!r}: " + ", ".join(p.id for p in tagged))
-    titled = [p for p in all_panes if target in p.title]
+    titled = [p for p in scope if target in p.title]
     if len(titled) == 1:
         return titled[0]
     if len(titled) > 1:
         raise SwarmError(f"{len(titled)} pane titles contain {target!r}; use an id or a tag: "
                          + ", ".join(f"{p.id} ({p.title})" for p in titled))
-    raise SwarmError(f"no pane with id, tag or title {target!r}")
+    elsewhere = not everywhere and any(p.tag == target or target in p.title for p in all_panes)
+    raise SwarmError(f"no pane with id, tag or title {target!r} in this window"
+                     + ("; there is one in another window: add --all" if elsewhere else "")
+                     if not everywhere else f"no pane with id, tag or title {target!r}")
+
+
+def tab_mates(pane: Pane) -> list[Pane]:
+    return [p for p in panes() if p.window == pane.window and p.tab == pane.tab]
+
+
+# ------------------------------------------------------------------ colour
+
+
+def parse_color(value: str) -> tuple[int, int, int] | None:
+    """An RGB triple, or None for reset."""
+    if value == "reset":
+        return None
+    if value in COLORS:
+        return COLORS[value]
+    if re.fullmatch(r"#?[0-9a-fA-F]{6}", value):
+        h = value.lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    raise SwarmError(f"colour {value!r}: a name ({', '.join(COLORS)}), #rrggbb, or reset")
+
+
+def set_color(tty: str, rgb: tuple[int, int, int] | None) -> None:
+    """iTerm's tab-colour escape, written to the pane's terminal device: nothing is typed into it."""
+    if rgb is None:
+        sequence = "\033]6;1;bg;*;default\a"
+    else:
+        sequence = "".join(f"\033]6;1;bg;{name};brightness;{v}\a" for name, v in zip(("red", "green", "blue"), rgb))
+    with open(tty, "w") as device:
+        device.write(sequence)
 
 
 # ------------------------------------------------------------------ pane operations
@@ -258,7 +323,8 @@ def grid(n: int, tall: bool) -> tuple[list[str], list[str]]:
     return steps, order
 
 
-def open_tab(window: str, specs: list[tuple[str, str]], layout: str = "auto") -> list[str]:
+def open_tab(window: str, specs: list[tuple[str, str]], layout: str = "auto",
+             color: tuple[int, int, int] | None = None) -> list[str]:
     """Open one tab with 1-8 panes laid out along the window's longer side."""
     n = len(specs)
     if not 1 <= n <= 8:
@@ -301,11 +367,156 @@ def open_tab(window: str, specs: list[tuple[str, str]], layout: str = "auto") ->
     body += [f'set out to out & (unique id of {var} as text) & linefeed' for var in order]
     body += ['return out', 'end tell']
     ids = osascript("on run argv\n" + "\n".join(body) + "\nend run").split()
+    ttys = {p.id: p.tty for p in panes()} if color else {}
     for pane_id, (name, command) in zip(ids, specs):
         tag_pane(pane_id, name)
+        if color and pane_id in ttys:
+            set_color(ttys[pane_id], color)
         if command:
             type_text(pane_id, runnable(command), enter=True)
     return ids
+
+
+# ------------------------------------------------------------------ map (iTerm's Python API)
+
+
+def load_api():
+    """The iterm2 package, re-running this command under `uv run --with iterm2` when it is missing."""
+    try:
+        import iterm2  # noqa: PLC0415
+        return iterm2
+    except ImportError:
+        pass
+    if os.environ.get("ITERM_SWARM_UV") != "1" and shutil.which("uv"):
+        env = dict(os.environ, ITERM_SWARM_UV="1")
+        os.execvpe("uv", ["uv", "run", "-q", "--with", "iterm2", "python3", os.path.abspath(__file__), *sys.argv[1:]], env)
+    raise SwarmError("map needs the iterm2 Python package (pip install iterm2, or install uv) and iTerm's "
+                     "Python API (Settings > General > Magic > Enable Python API)")
+
+
+def layout_snapshot() -> list[dict]:
+    """Every window's frame and every tab's panes with their pixel frames, from iTerm's Python API."""
+    iterm2 = load_api()
+    found: list[dict] = []
+
+    async def collect(connection):
+        app = await iterm2.async_get_app(connection)
+        for w in app.terminal_windows:
+            frame = await w.async_get_frame()
+            tabs = []
+            for t in w.tabs:
+                sessions = []
+                for s in t.sessions:
+                    f = s.frame
+                    sessions.append({"id": s.session_id, "columns": s.grid_size.width, "rows": s.grid_size.height,
+                                     "x": f.origin.x, "y": f.origin.y, "w": f.size.width, "h": f.size.height})
+                tabs.append({"current": w.current_tab is not None and w.current_tab.tab_id == t.tab_id,
+                             "panes": sessions})
+            found.append({"width": frame.size.width, "height": frame.size.height, "tabs": tabs})
+
+    try:
+        iterm2.run_until_complete(collect)
+    except Exception as error:  # the API refuses or is off
+        raise SwarmError(f"iTerm's Python API did not answer ({error}); enable it in Settings > General > Magic")
+    return found
+
+
+def split_result(columns: int, rows: int) -> str:
+    if columns >= CELL_ASPECT * rows:
+        return f"beside: 2 x {columns // 2}x{rows}"
+    return f"below: 2 x {columns}x{rows // 2}"
+
+
+def draw_tab(panes_in_tab: list[dict], labels: list[str], width: int) -> list[str]:
+    total_w = max(p["x"] + p["w"] for p in panes_in_tab) or 1
+    total_h = max(p["y"] + p["h"] for p in panes_in_tab) or 1
+    height = max(4, round(width * total_h / total_w / CELL_ASPECT))
+    canvas = [[" "] * width for _ in range(height)]
+
+    def put(r: int, c: int, ch: str) -> None:
+        if canvas[r][c] == "+" or (canvas[r][c] in "-|" and ch in "-|" and canvas[r][c] != ch):
+            ch = "+"
+        canvas[r][c] = ch
+
+    boxes = []
+    for p in panes_in_tab:
+        boxes.append([round(p["x"] / total_w * (width - 1)), round((p["x"] + p["w"]) / total_w * (width - 1)),
+                      round(p["y"] / total_h * (height - 1)), round((p["y"] + p["h"]) / total_h * (height - 1))])
+    # iTerm's dividers are a pixel wide: a pane starting one cell after another ends shares its border
+    rights, bottoms = {b[1] for b in boxes}, {b[3] for b in boxes}
+    for b in boxes:
+        if b[0] - 1 in rights:
+            b[0] -= 1
+        if b[2] - 1 in bottoms:
+            b[2] -= 1
+    for (x0, x1, y0, y1), label in zip(boxes, labels):
+        for c in range(x0, x1 + 1):
+            put(y0, c, "-"); put(y1, c, "-")
+        for r in range(y0, y1 + 1):
+            put(r, x0, "|"); put(r, x1, "|")
+        for r, c in ((y0, x0), (y0, x1), (y1, x0), (y1, x1)):
+            canvas[r][c] = "+"
+        room = x1 - x0 - 1
+        if room > 0 and y1 - y0 > 1:
+            for k, ch in enumerate(label[:room]):
+                canvas[y0 + 1][x0 + 1 + k] = ch
+    return ["".join(row) for row in canvas]
+
+
+def render_map(everywhere: bool, width: int, as_json: bool) -> str:
+    rows = panes()
+    by_id = {p.id: p for p in rows}
+    home = home_window(rows)
+    me = os.environ.get("ITERM_SESSION_ID", "").split(":")[-1]
+    windows = []
+    for w in layout_snapshot():
+        first = next((by_id[s["id"]] for t in w["tabs"] for s in t["panes"] if s["id"] in by_id), None)
+        if first is None or (not everywhere and first.window != home):
+            continue
+        w["number"] = first.window
+        for t in w["tabs"]:
+            for s in t["panes"]:
+                info = by_id.get(s["id"])
+                s.update(tag=info.tag if info else "", title=info.title if info else "", tty=info.tty if info else "",
+                         you=s["id"] == me)
+            t["index"] = by_id[t["panes"][0]["id"]].tab if t["panes"] and t["panes"][0]["id"] in by_id else 0
+        windows.append(w)
+    windows.sort(key=lambda w: w["number"] != home)
+    if as_json:
+        return json.dumps(windows, indent=2)
+
+    out: list[str] = []
+    for w in windows:
+        shape = "portrait" if w["height"] > w["width"] else "landscape"
+        here = " · this window" if w["number"] == home else ""
+        out.append(f"w{w['number']}{here} · {w['width']:.0f}x{w['height']:.0f} px, {shape} · {len(w['tabs'])} tab(s)")
+        blocks = []
+        for t in w["tabs"]:
+            labels = [f"{i}{'*' if s['you'] else ''}{' ' + s['tag'] if s['tag'] else ''}" for i, s in enumerate(t["panes"], 1)]
+            drawing = draw_tab(t["panes"], labels, width)
+            head = f"t{t['index']} {len(t['panes'])}/{MAX_PANES}{' shown' if t['current'] else ''}"
+            blocks.append([head.ljust(width)] + drawing)
+        per_row = max(1, 110 // (width + 3))
+        for start in range(0, len(blocks), per_row):
+            group = blocks[start:start + per_row]
+            tallest = max(len(b) for b in group)
+            for line in range(tallest):
+                out.append("   ".join((b[line] if line < len(b) else " " * width) for b in group).rstrip())
+            out.append("")
+        for t in w["tabs"]:
+            biggest = max(t["panes"], key=lambda s: s["columns"] * s["rows"])
+            free = MAX_PANES - len(t["panes"])
+            for i, s in enumerate(t["panes"], 1):
+                notes = []
+                if s["you"]:
+                    notes.append("you are here")
+                if s is biggest and free:
+                    notes.append("most room, split " + split_result(s["columns"], s["rows"]))
+                title = s["title"][:32]
+                out.append(f"t{t['index']} {i}  {s['id'][:8]}  {s['columns']:>3}x{s['rows']:<3}  {s['tag'] or '-':<10} {title:<32}  {'; '.join(notes)}".rstrip())
+            out.append(f"t{t['index']}    {free} more pane(s) fit" if free else f"t{t['index']}    full: {MAX_PANES} panes")
+        out.append("")
+    return "\n".join(out).rstrip()
 
 
 # ------------------------------------------------------------------ CLI
@@ -315,18 +526,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="iterm-swarm", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
+    scope = argparse.ArgumentParser(add_help=False)
+    scope.add_argument("--all", action="store_true", help="every iTerm window, not only this one")
 
-    p = sub.add_parser("list", help="every window, tab and pane")
+    p = sub.add_parser("map", parents=[scope], help="draw the window's tabs and panes")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--width", type=int, default=24, help="characters per tab drawing (default 24)")
+
+    p = sub.add_parser("list", parents=[scope], help="windows, tabs and panes as rows")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("tab", help="open a tab of 1-8 tagged panes")
     p.add_argument("--window", default="current", help="current (default), new, or a window id")
     p.add_argument("--layout", choices=["auto", "wide", "tall"], default="auto",
                    help="auto (default): from the window's shape; tall stacks panes first")
+    p.add_argument("--color", help="tab colour: a name, #rrggbb")
     p.add_argument("--pane", action="append", required=True, metavar="NAME=CMD",
                    help="one pane: its tag and the command to run (CMD may be empty)")
 
-    p = sub.add_parser("split", help="add a pane beside TARGET")
+    p = sub.add_parser("split", help="add a pane beside TARGET", parents=[scope])
     p.add_argument("target")
     side = p.add_mutually_exclusive_group()
     side.add_argument("--beside", action="store_const", dest="where", const="beside")
@@ -335,52 +553,62 @@ def main() -> int:
     p.add_argument("--tag")
     p.add_argument("--run", metavar="CMD")
 
-    p = sub.add_parser("tag", help="tag a pane")
+    p = sub.add_parser("tag", help="tag a pane", parents=[scope])
     p.add_argument("target")
     p.add_argument("name")
 
-    p = sub.add_parser("send", help="type text into a pane, then press Enter")
+    p = sub.add_parser("send", help="type text into a pane, then press Enter", parents=[scope])
     p.add_argument("target")
     p.add_argument("text")
     p.add_argument("--no-enter", action="store_true")
 
-    p = sub.add_parser("key", help="press one key in a pane")
+    p = sub.add_parser("key", help="press one key in a pane", parents=[scope])
     p.add_argument("target")
     p.add_argument("key", choices=list(KEYS))
 
-    p = sub.add_parser("read", help="print a pane's screen text")
+    p = sub.add_parser("read", help="print a pane's screen text", parents=[scope])
     p.add_argument("target")
     p.add_argument("--lines", type=int, default=0, help="only the last N non-empty lines")
 
-    p = sub.add_parser("wait", help="wait until a pane's screen matches REGEX")
+    p = sub.add_parser("wait", help="wait until a pane's screen matches REGEX", parents=[scope])
     p.add_argument("target")
     p.add_argument("pattern")
     p.add_argument("--timeout", type=float, default=60)
 
-    p = sub.add_parser("focus", help="bring a pane forward")
+    p = sub.add_parser("focus", help="bring a pane forward", parents=[scope])
     p.add_argument("target")
 
-    p = sub.add_parser("close", help="close panes")
+    p = sub.add_parser("close", help="close panes", parents=[scope])
     p.add_argument("targets", nargs="+")
+
+    p = sub.add_parser("color", parents=[scope], help="colour a tab")
+    p.add_argument("target")
+    p.add_argument("color", help="a name, #rrggbb, or reset")
+    p.add_argument("--pane", action="store_true", help="only this pane, not its whole tab")
 
     args = parser.parse_args()
     try:
-        if args.cmd == "list":
-            rows = panes()
+        if args.cmd == "map":
+            print(render_map(args.all, max(12, args.width), args.json))
+        elif args.cmd == "list":
+            rows = in_scope(panes(), args.all)
             if args.json:
                 print(json.dumps([asdict(r) for r in rows], indent=2))
             else:
                 for r in rows:
-                    print(f"w{r.window} t{r.tab}  {r.id}  {r.tty:<12} {r.tag or '-':<12} {r.title}")
+                    print(f"w{r.window} t{r.tab}  {r.id}  {r.columns:>3}x{r.rows:<3} {r.tty:<12} {r.tag or '-':<12} {r.title}")
         elif args.cmd == "tab":
             specs = []
             for spec in args.pane:
                 name, _, command = spec.partition("=")
                 specs.append((name.strip(), command))
-            for pane_id, (name, _) in zip(open_tab(args.window, specs, args.layout), specs):
+            color = parse_color(args.color) if args.color else None
+            for pane_id, (name, _) in zip(open_tab(args.window, specs, args.layout, color), specs):
                 print(f"{pane_id}  {name}")
         elif args.cmd == "split":
-            anchor = resolve(args.target)
+            anchor = resolve(args.target, args.all)
+            if len(tab_mates(anchor)) >= MAX_PANES:
+                raise SwarmError(f"that tab already holds {MAX_PANES} panes; open a new tab")
             new_id = split(anchor.id, args.where)
             if args.tag:
                 tag_pane(new_id, args.tag)
@@ -388,18 +616,18 @@ def main() -> int:
                 type_text(new_id, runnable(args.run), enter=True)
             print(new_id)
         elif args.cmd == "tag":
-            tag_pane(resolve(args.target).id, args.name)
+            tag_pane(resolve(args.target, args.all).id, args.name)
         elif args.cmd == "send":
-            type_text(resolve(args.target).id, args.text, enter=not args.no_enter)
+            type_text(resolve(args.target, args.all).id, args.text, enter=not args.no_enter)
         elif args.cmd == "key":
-            press(resolve(args.target).id, args.key)
+            press(resolve(args.target, args.all).id, args.key)
         elif args.cmd == "read":
-            text = screen(resolve(args.target).id)
+            text = screen(resolve(args.target, args.all).id)
             if args.lines:
                 text = "\n".join([l for l in text.splitlines() if l.strip()][-args.lines:])
             print(text)
         elif args.cmd == "wait":
-            pane = resolve(args.target)
+            pane = resolve(args.target, args.all)
             pattern = re.compile(args.pattern, re.MULTILINE)
             deadline = time.monotonic() + args.timeout
             while True:
@@ -411,16 +639,23 @@ def main() -> int:
                     return 2
                 time.sleep(1)
         elif args.cmd == "focus":
-            on_pane(resolve(args.target).id, '''            select w
+            on_pane(resolve(args.target, args.all).id, '''            select w
             tell t to select
             tell s to select
             return "ok"''')
         elif args.cmd == "close":
-            ids = [resolve(t).id for t in args.targets]
+            ids = [resolve(t, args.all).id for t in args.targets]
             for pane_id in ids:
                 on_pane(pane_id, '''            close s
             return "ok"''')
             print(f"closed {len(ids)}")
+        elif args.cmd == "color":
+            pane = resolve(args.target, args.all)
+            rgb = parse_color(args.color)
+            targets = [pane] if args.pane else tab_mates(pane)
+            for p in targets:
+                set_color(p.tty, rgb)
+            print(f"coloured {len(targets)} pane(s)")
     except SwarmError as error:
         print(f"iterm-swarm: {error}", file=sys.stderr)
         return 1
