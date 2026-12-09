@@ -22,8 +22,8 @@ macOS with iTerm2 and `python3` only. No dependencies: the command is one Python
 | Command | |
 |---|---|
 | `list [--json]` | every window, tab and pane: id, tty, tag, title |
-| `tab --pane NAME=CMD ...` | one tab of 1–8 tagged panes, each running CMD |
-| `split TARGET [--horizontal] [--tag N] [--run CMD]` | a new pane beside TARGET, in its tab |
+| `tab [--layout auto\|wide\|tall] --pane NAME=CMD ...` | one tab of 1–8 tagged panes, each running CMD |
+| `split TARGET [--beside\|--below] [--tag N] [--run CMD]` | a new pane next to TARGET, in its tab |
 | `tag TARGET NAME` | tag a pane (iTerm variable `user.swarm_tag`) |
 | `send TARGET TEXT [--no-enter]` | type, then press Enter as its own keystroke |
 | `key TARGET enter\|ctrl-c\|ctrl-d\|escape\|tab` | press one key |
@@ -41,6 +41,8 @@ A TARGET is a pane id, `self`, or a tag (falling back to a unique title match).
 - **The 1024-byte line.** A terminal in canonical mode drops input past 1024 bytes on one line,
   leaving the shell waiting for a closing quote. Launch commands longer than 900 bytes are
   written to a script file and sourced in the pane.
+- **Rotated screens.** A window on a portrait screen is taller than wide. `tab` stacks rows first
+  there and columns first in a wide window; `split` cuts a pane across its longer side.
 - **Shifting indexes.** Tabs and windows renumber as they close, so everything is addressed by
   pane id or tag, never by position.
 

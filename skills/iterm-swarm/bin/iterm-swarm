@@ -9,8 +9,13 @@ Panes are addressed by a TARGET:
 
 Commands:
   list [--json]                                   every window, tab and pane
-  tab [--window current|new|<id>] --pane NAME=CMD ...   open a tab of 1-8 panes, each tagged and running CMD
-  split TARGET [--horizontal] [--tag NAME] [--run CMD]  add a pane beside TARGET, in its tab
+  tab [--window current|new|<id>] [--layout auto|wide|tall] --pane NAME=CMD ...
+                                                  open a tab of 1-8 panes, each tagged and running CMD
+  split TARGET [--beside|--below] [--tag NAME] [--run CMD]  add a pane next to TARGET, in its tab
+
+Layout follows the shape of the space: a tall window (a rotated screen) stacks panes first and
+adds a second column after; a wide one makes columns first. `split` cuts the target pane across
+its longer side unless told --beside or --below.
   tag TARGET NAME                                 tag a pane
   send TARGET TEXT [--no-enter]                   type TEXT, then press Enter as a separate keystroke
   key TARGET enter|ctrl-c|ctrl-d|escape|tab       press one key
@@ -37,6 +42,9 @@ SEP = "\x1f"
 # A terminal in canonical mode takes at most 1024 bytes per typed line (MAX_CANON).
 # Longer commands are written to a script file and the pane runs that file instead.
 LINE_LIMIT = 900
+# A terminal cell is about twice as tall as it is wide: a pane of C columns and R rows is wide
+# when C >= CELL_ASPECT * R.
+CELL_ASPECT = 2.0
 
 
 class SwarmError(Exception):
@@ -205,19 +213,58 @@ def screen(pane_id: str) -> str:
     return "\n".join(line.rstrip() for line in text.splitlines()).rstrip("\n")
 
 
-def split(pane_id: str, horizontal: bool) -> str:
-    direction = "horizontally" if horizontal else "vertically"
+def pane_size(pane_id: str) -> tuple[int, int]:
+    cols, rows = on_pane(pane_id, '''            return ((columns of s) as text) & " " & ((rows of s) as text)''').split()
+    return int(cols), int(rows)
+
+
+def split(pane_id: str, where: str = "auto") -> str:
+    """where: beside, below, or auto (across the pane's longer side)."""
+    if where == "auto":
+        cols, rows = pane_size(pane_id)
+        where = "beside" if cols >= CELL_ASPECT * rows else "below"
+    # iTerm names the divider: a vertical divider puts the new pane beside, a horizontal one below.
+    direction = "vertically" if where == "beside" else "horizontally"
     return on_pane(pane_id, f'''            tell s to set newPane to (split {direction} with default profile)
             return (unique id of newPane as text)''')
 
 
-def open_tab(window: str, specs: list[tuple[str, str]]) -> list[str]:
-    """Open one tab with 1-8 panes: up to four columns, a second row under the first columns."""
+def grid(n: int, tall: bool) -> tuple[list[str], list[str]]:
+    """AppleScript split steps and the pane variables in reading order, for n panes.
+
+    The first axis follows the window's longer side: columns side by side in a wide window, rows
+    stacked in a tall one. It gets n panes (up to two) or ceil(n/2), split largest-first so they
+    come out equal; the rest go across, one under (or beside) each of the first ones.
+    """
+    first, second = ("horizontally", "vertically") if tall else ("vertically", "horizontally")
+    count = n if n <= 2 else (n + 1) // 2
+    segments: list[tuple[str, float]] = [("p1", 1.0)]
+    steps: list[str] = []
+    made = 1
+    while len(segments) < count:
+        i = max(range(len(segments)), key=lambda k: (segments[k][1], -k))
+        var, size = segments[i]
+        made += 1
+        new = f"p{made}"
+        steps.append(f"tell {var} to set {new} to (split {first} with default profile)")
+        segments[i] = (var, size / 2)
+        segments.insert(i + 1, (new, size / 2))
+    order = [var for var, _ in segments]
+    for j in range(n - count):
+        made += 1
+        new = f"p{made}"
+        steps.append(f"tell {order[j]} to set {new} to (split {second} with default profile)")
+        order.append(new)
+    return steps, order
+
+
+def open_tab(window: str, specs: list[tuple[str, str]], layout: str = "auto") -> list[str]:
+    """Open one tab with 1-8 panes laid out along the window's longer side."""
     n = len(specs)
     if not 1 <= n <= 8:
         raise SwarmError("a tab holds one to eight panes")
     if window == "new":
-        head = "set targetWindow to (create window with default profile)\nset c1 to current session of current tab of targetWindow"
+        head = "set targetWindow to (create window with default profile)\n    set p1 to current session of current tab of targetWindow"
     else:
         if window == "current":
             try:
@@ -237,20 +284,23 @@ def open_tab(window: str, specs: list[tuple[str, str]]) -> list[str]:
         head = ("set targetWindow to missing value" + locate
                 + "\n    if targetWindow is missing value then set targetWindow to current window"
                 + "\n    tell targetWindow to set newTab to (create tab with default profile)"
-                + "\n    set c1 to current session of newTab")
-    cols = n if n <= 2 else (n + 1) // 2
-    lines = [head]
-    for i in range(2, cols + 1):
-        lines.append(f"tell c{i - 1} to set c{i} to (split vertically with default profile)")
-    names = [f"c{i}" for i in range(1, cols + 1)]
-    for j in range(1, n - cols + 1):
-        lines.append(f"tell c{j} to set r{j} to (split horizontally with default profile)")
-        names.append(f"r{j}")
-    lines.append('set out to ""')
-    for k, var in enumerate(names, start=1):
-        lines.append(f'set out to out & (unique id of {var} as text) & linefeed')
-    script = "on run argv\n  tell application \"iTerm\"\n    " + "\n    ".join(lines) + "\n    return out\n  end tell\nend run"
-    ids = osascript(script).split()
+                + "\n    set p1 to current session of newTab")
+    measure = "set b to bounds of targetWindow\n    set shape to ((item 3 of b) - (item 1 of b)) & \" \" & ((item 4 of b) - (item 2 of b))"
+    script = ("on run argv\n  tell application \"iTerm\"\n    " + head + "\n    " + measure
+              + "\n    return (shape as text) & \" \" & (unique id of p1 as text)\n  end tell\nend run")
+    width, height, first_id = osascript(script).split()
+    tall = layout == "tall" or (layout == "auto" and int(height) > int(width))
+    steps, order = grid(n, tall)
+    body = [f'set p1 to missing value',
+            'tell application "iTerm"',
+            'repeat with w in windows', 'repeat with t in tabs of w', 'repeat with s in sessions of t',
+            f'if (unique id of s as text) is "{first_id}" then set p1 to s',
+            'end repeat', 'end repeat', 'end repeat']
+    body += steps
+    body.append('set out to ""')
+    body += [f'set out to out & (unique id of {var} as text) & linefeed' for var in order]
+    body += ['return out', 'end tell']
+    ids = osascript("on run argv\n" + "\n".join(body) + "\nend run").split()
     for pane_id, (name, command) in zip(ids, specs):
         tag_pane(pane_id, name)
         if command:
@@ -271,12 +321,17 @@ def main() -> int:
 
     p = sub.add_parser("tab", help="open a tab of 1-8 tagged panes")
     p.add_argument("--window", default="current", help="current (default), new, or a window id")
+    p.add_argument("--layout", choices=["auto", "wide", "tall"], default="auto",
+                   help="auto (default): from the window's shape; tall stacks panes first")
     p.add_argument("--pane", action="append", required=True, metavar="NAME=CMD",
                    help="one pane: its tag and the command to run (CMD may be empty)")
 
     p = sub.add_parser("split", help="add a pane beside TARGET")
     p.add_argument("target")
-    p.add_argument("--horizontal", action="store_true", help="below instead of beside")
+    side = p.add_mutually_exclusive_group()
+    side.add_argument("--beside", action="store_const", dest="where", const="beside")
+    side.add_argument("--below", action="store_const", dest="where", const="below")
+    p.set_defaults(where="auto")
     p.add_argument("--tag")
     p.add_argument("--run", metavar="CMD")
 
@@ -322,11 +377,11 @@ def main() -> int:
             for spec in args.pane:
                 name, _, command = spec.partition("=")
                 specs.append((name.strip(), command))
-            for pane_id, (name, _) in zip(open_tab(args.window, specs), specs):
+            for pane_id, (name, _) in zip(open_tab(args.window, specs, args.layout), specs):
                 print(f"{pane_id}  {name}")
         elif args.cmd == "split":
             anchor = resolve(args.target)
-            new_id = split(anchor.id, args.horizontal)
+            new_id = split(anchor.id, args.where)
             if args.tag:
                 tag_pane(new_id, args.tag)
             if args.run:

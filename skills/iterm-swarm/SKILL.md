@@ -32,8 +32,8 @@ address your own panes by tag. Titles change as programs run; tags and ids do no
 
 ```sh
 iterm-swarm list [--json]                                   # window, tab, pane id, tty, tag, title
-iterm-swarm tab [--window current|new|<id>] --pane NAME=CMD [--pane NAME=CMD ...]
-iterm-swarm split TARGET [--horizontal] [--tag NAME] [--run CMD]
+iterm-swarm tab [--window current|new|<id>] [--layout auto|wide|tall] --pane NAME=CMD [--pane NAME=CMD ...]
+iterm-swarm split TARGET [--beside|--below] [--tag NAME] [--run CMD]
 iterm-swarm tag TARGET NAME
 iterm-swarm send TARGET TEXT [--no-enter]
 iterm-swarm key TARGET enter|ctrl-c|ctrl-d|escape|tab
@@ -43,11 +43,22 @@ iterm-swarm focus TARGET
 iterm-swarm close TARGET [TARGET ...]
 ```
 
-- `tab` opens one tab with one to eight panes: up to four columns, a second row below the first
-  ones. `--window current` (default) is the window this command runs in; `new` opens a window.
-  It prints each new pane's id and tag.
-- `split` adds one pane beside TARGET (below with `--horizontal`), in TARGET's tab, and prints
-  its id.
+- `tab` opens one tab with one to eight panes. `--window current` (default) is the window this
+  command runs in; `new` opens a window. It prints each new pane's id and tag.
+- `split` adds one pane next to TARGET, in TARGET's tab, and prints its id.
+
+## Layout follows the shape of the space
+
+Screens are often rotated, and a window on a portrait screen is taller than wide. Splitting it
+side by side first gives slivers, so both commands look at the shape before the first split:
+
+- `tab` reads the window's bounds. **Wide**: columns first (up to four), a second row under the
+  first columns. **Tall**: rows first (up to four), a second column beside the first rows.
+  `--layout wide|tall` overrides. The first-axis panes are split largest-first, so two and four
+  come out equal (three cannot: iTerm halves a pane, giving 1/4, 1/4, 1/2).
+- `split` reads the target pane's columns and rows (a cell is about twice as tall as wide) and
+  cuts across its longer side: beside in a wide pane, below in a tall one. `--beside` and
+  `--below` override.
 - `send` types TEXT, waits a moment, then presses Enter as a separate keystroke. Agent TUIs
   (Claude Code, Codex) read fast typing as a paste and keep a newline inside it, so text and
   Enter must be two events. `--no-enter` only types.
