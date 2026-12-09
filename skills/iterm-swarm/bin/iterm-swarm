@@ -17,7 +17,9 @@ Commands:
   list [--all] [--json]                           windows, tabs and panes as rows
   tab [--window current|new|<id>] [--layout auto|wide|tall] [--color C] --pane NAME=CMD ...
                                                   open a tab of 1-8 panes, each tagged and running CMD
-  split TARGET [--beside|--below] [--tag NAME] [--run CMD]   add a pane next to TARGET, in its tab
+  split TARGET [--beside|--below|--above|--left] [--tag NAME] [--run CMD]
+                                                  add a pane next to TARGET, in its tab
+  resize TARGET=WEIGHT ... [--axis rows|columns]  share those panes' space by weight (1 2 1 = 1/4 1/2 1/4)
   color TARGET COLOR|reset [--pane]               colour TARGET's tab (every pane in it), or one pane
   tag TARGET NAME                                 tag a pane
   send TARGET TEXT [--no-enter]                   type TEXT, then press Enter as a separate keystroke
@@ -295,7 +297,9 @@ def pane_size(pane_id: str) -> tuple[int, int]:
 
 
 def split(pane_id: str, where: str = "auto") -> str:
-    """where: beside, below, or auto (across the pane's longer side)."""
+    """where: beside, below, above, left, or auto (across the pane's longer side)."""
+    if where in ("above", "left"):
+        return split_before(pane_id, vertical=(where == "left"))
     if where == "auto":
         cols, rows = pane_size(pane_id)
         where = "beside" if cols >= CELL_ASPECT * rows else "below"
@@ -433,6 +437,63 @@ def layout_snapshot() -> list[dict]:
     return found
 
 
+def split_before(pane_id: str, vertical: bool) -> str:
+    """Split with the new pane above (or left of) the target; AppleScript only splits after."""
+    iterm2 = load_api()
+    made: list[str] = []
+
+    async def run(connection):
+        app = await iterm2.async_get_app(connection)
+        session = app.get_session_by_id(pane_id)
+        if session is None:
+            raise SwarmError(f"no pane {pane_id}")
+        new = await session.async_split_pane(vertical=vertical, before=True)
+        made.append(new.session_id)
+
+    iterm2.run_until_complete(run)
+    if not made:
+        raise SwarmError("iTerm did not split the pane")
+    return made[0]
+
+
+def resize(weights: list[tuple[Pane, float]], axis: str) -> list[tuple[str, int]]:
+    """Share the panes' combined rows (or columns) out by weight; every other pane keeps its size.
+
+    The panes must sit in one tab, stacked (rows) or side by side (columns); axis auto picks the
+    one they share. iTerm keeps the window's size, so the shares are of the space they hold now.
+    """
+    if len({(p.window, p.tab) for p, _ in weights}) != 1:
+        raise SwarmError("resize works on panes of one tab")
+    iterm2 = load_api()
+    result: list[tuple[str, int]] = []
+
+    async def run(connection):
+        app = await iterm2.async_get_app(connection)
+        sessions = [app.get_session_by_id(p.id) for p, _ in weights]
+        if any(s is None for s in sessions):
+            raise SwarmError("a pane vanished")
+        use = axis
+        if use == "auto":
+            xs = {round(s.frame.origin.x) for s in sessions}
+            use = "rows" if len(xs) == 1 else "columns"
+        total = sum(s.grid_size.height if use == "rows" else s.grid_size.width for s in sessions)
+        weight_sum = sum(w for _, w in weights)
+        shares = [max(2, int(total * w / weight_sum)) for _, w in weights]
+        shares[-1] += total - sum(shares)
+        tab = sessions[0].tab
+        for other in tab.sessions:
+            other.preferred_size = other.grid_size
+        for s, share in zip(sessions, shares):
+            size = s.grid_size
+            s.preferred_size = (iterm2.util.Size(size.width, share) if use == "rows"
+                                else iterm2.util.Size(share, size.height))
+            result.append((s.session_id, share))
+        await tab.async_update_layout()
+
+    iterm2.run_until_complete(run)
+    return result
+
+
 def split_result(columns: int, rows: int) -> str:
     if columns >= CELL_ASPECT * rows:
         return f"beside: 2 x {columns // 2}x{rows}"
@@ -562,10 +623,17 @@ def main() -> int:
     side = p.add_mutually_exclusive_group()
     side.add_argument("--beside", action="store_const", dest="where", const="beside")
     side.add_argument("--below", action="store_const", dest="where", const="below")
+    side.add_argument("--above", action="store_const", dest="where", const="above")
+    side.add_argument("--left", action="store_const", dest="where", const="left")
     p.set_defaults(where="auto")
     p.add_argument("--tag")
     p.add_argument("--run", metavar="CMD")
     p.add_argument("--cwd", default=os.getcwd(), help="directory the pane starts in (default: this one; '' for none)")
+
+    p = sub.add_parser("resize", parents=[scope], help="share panes' space by weight")
+    p.add_argument("weights", nargs="+", metavar="TARGET=WEIGHT")
+    p.add_argument("--axis", choices=["auto", "rows", "columns"], default="auto",
+                   help="rows for stacked panes, columns for side by side (default: from their position)")
 
     p = sub.add_parser("tag", help="tag a pane", parents=[scope])
     p.add_argument("target")
@@ -630,6 +698,15 @@ def main() -> int:
             if line:
                 type_text(new_id, runnable(line), enter=True)
             print(new_id)
+        elif args.cmd == "resize":
+            pairs = []
+            for spec in args.weights:
+                target, _, weight = spec.rpartition("=")
+                if not target or not weight:
+                    raise SwarmError(f"expected TARGET=WEIGHT, got {spec!r}")
+                pairs.append((resolve(target, args.all), float(weight)))
+            for pane_id, share in resize(pairs, args.axis):
+                print(f"{pane_id}  {share}")
         elif args.cmd == "tag":
             tag_pane(resolve(args.target, args.all).id, args.name)
         elif args.cmd == "send":

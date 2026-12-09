@@ -25,7 +25,8 @@ also reads iTerm's Python API through the `iterm2` package, fetched by `uv` if i
 | `map [--all] [--json]` | the window's tabs drawn to scale: panes, sizes, which has room, how many more fit |
 | `list [--all] [--json]` | windows, tabs and panes as rows: id, size, tty, tag, title |
 | `tab [--layout auto\|wide\|tall] [--color C] --pane NAME=CMD ...` | one tab of 1–8 tagged panes, each running CMD |
-| `split TARGET [--beside\|--below] [--tag N] [--run CMD]` | a new pane next to TARGET, in its tab |
+| `split TARGET [--beside\|--below\|--above\|--left] [--tag N] [--run CMD]` | a new pane next to TARGET, in its tab |
+| `resize TARGET=WEIGHT ...` | share those panes' space by weight: `a=1 b=2 c=1` gives ¼ ½ ¼ |
 | `tag TARGET NAME` | tag a pane (iTerm variable `user.swarm_tag`) |
 | `send TARGET TEXT [--no-enter]` | type, then press Enter as its own keystroke |
 | `key TARGET enter\|ctrl-c\|ctrl-d\|escape\|tab` | press one key |

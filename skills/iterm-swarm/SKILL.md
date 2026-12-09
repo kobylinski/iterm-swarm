@@ -72,7 +72,8 @@ address your own panes by tag. Titles change as programs run; tags and ids do no
 iterm-swarm map [--all] [--json] [--width N]                # tabs drawn to scale, sizes, free room
 iterm-swarm list [--all] [--json]                           # window, tab, pane id, size, tty, tag, title
 iterm-swarm tab [--window current|new|<id>] [--layout auto|wide|tall] [--color C] [--cwd DIR] --pane NAME=CMD [--pane NAME=CMD ...]
-iterm-swarm split TARGET [--beside|--below] [--tag NAME] [--run CMD] [--cwd DIR]
+iterm-swarm split TARGET [--beside|--below|--above|--left] [--tag NAME] [--run CMD] [--cwd DIR]
+iterm-swarm resize TARGET=WEIGHT ... [--axis rows|columns]   # e.g. top=1 mid=2 bottom=1 -> 1/4 1/2 1/4
 iterm-swarm color TARGET red|orange|yellow|green|teal|blue|purple|pink|gray|#rrggbb|reset [--pane]
 iterm-swarm tag TARGET NAME
 iterm-swarm send TARGET TEXT [--no-enter]
