@@ -6,8 +6,9 @@ several CLI agents or processes side by side with one command, and to keep talki
 afterwards. It knows nothing about any agent: you bring the commands, it runs the panes.
 
 ```sh
-iterm-swarm tab --pane "server=cd ~/app && npm run dev" \
-                --pane "reviewer=cd ~/app && claude 'Review the open diff.'"
+cd ~/app
+iterm-swarm tab --pane "server=npm run dev" \
+                --pane "reviewer=claude 'Review the open diff.'"
 iterm-swarm wait server 'ready' --timeout 60
 iterm-swarm send reviewer "Summarise your findings in three lines."
 iterm-swarm read reviewer --lines 5
@@ -36,7 +37,7 @@ also reads iTerm's Python API through the `iterm2` package, fetched by `uv` if i
 
 A TARGET is a pane id, `self`, or a tag (falling back to a unique title match). Everything works
 in the window the command runs from; `--all` reaches every window. A tab holds at most eight
-panes.
+panes. New panes start in the directory the command was run from (`--cwd DIR` for another).
 
 ## Things it handles for you
 

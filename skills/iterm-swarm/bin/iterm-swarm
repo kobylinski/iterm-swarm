@@ -3,6 +3,8 @@
 
 Scope: every command works in the iTerm window it is run from (iTerm's front window when run
 outside iTerm). --all widens a command to every window. A pane id always works anywhere.
+New panes (tab, split) start in the directory this command runs from; --cwd DIR picks another,
+--cwd '' leaves the pane where its shell starts.
 
 Panes are addressed by a TARGET:
   <UUID>           the pane's unique id (as `list` prints it, or the tail of $ITERM_SESSION_ID)
@@ -36,6 +38,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -232,6 +235,14 @@ def on_pane(pane_id: str, body: str, *args: str) -> str:
     return osascript(FIND.format(body=body), pane_id, *args)
 
 
+def in_dir(cwd: str, command: str) -> str:
+    """The line a new pane runs first: cd to cwd, then the command only if the cd worked."""
+    if not cwd:
+        return command
+    step = f"cd {shlex.quote(os.path.abspath(os.path.expanduser(cwd)))}"
+    return f"{step} && {command}" if command else step
+
+
 def runnable(command: str) -> str:
     """A line short enough to type; a long command goes into a script file that the pane runs."""
     if len(command.encode()) <= LINE_LIMIT:
@@ -324,7 +335,7 @@ def grid(n: int, tall: bool) -> tuple[list[str], list[str]]:
 
 
 def open_tab(window: str, specs: list[tuple[str, str]], layout: str = "auto",
-             color: tuple[int, int, int] | None = None) -> list[str]:
+             color: tuple[int, int, int] | None = None, cwd: str = "") -> list[str]:
     """Open one tab with 1-8 panes laid out along the window's longer side."""
     n = len(specs)
     if not 1 <= n <= 8:
@@ -372,8 +383,9 @@ def open_tab(window: str, specs: list[tuple[str, str]], layout: str = "auto",
         tag_pane(pane_id, name)
         if color and pane_id in ttys:
             set_color(ttys[pane_id], color)
-        if command:
-            type_text(pane_id, runnable(command), enter=True)
+        line = in_dir(cwd, command)
+        if line:
+            type_text(pane_id, runnable(line), enter=True)
     return ids
 
 
@@ -541,6 +553,7 @@ def main() -> int:
     p.add_argument("--layout", choices=["auto", "wide", "tall"], default="auto",
                    help="auto (default): from the window's shape; tall stacks panes first")
     p.add_argument("--color", help="tab colour: a name, #rrggbb")
+    p.add_argument("--cwd", default=os.getcwd(), help="directory the panes start in (default: this one; '' for none)")
     p.add_argument("--pane", action="append", required=True, metavar="NAME=CMD",
                    help="one pane: its tag and the command to run (CMD may be empty)")
 
@@ -552,6 +565,7 @@ def main() -> int:
     p.set_defaults(where="auto")
     p.add_argument("--tag")
     p.add_argument("--run", metavar="CMD")
+    p.add_argument("--cwd", default=os.getcwd(), help="directory the pane starts in (default: this one; '' for none)")
 
     p = sub.add_parser("tag", help="tag a pane", parents=[scope])
     p.add_argument("target")
@@ -603,7 +617,7 @@ def main() -> int:
                 name, _, command = spec.partition("=")
                 specs.append((name.strip(), command))
             color = parse_color(args.color) if args.color else None
-            for pane_id, (name, _) in zip(open_tab(args.window, specs, args.layout, color), specs):
+            for pane_id, (name, _) in zip(open_tab(args.window, specs, args.layout, color, args.cwd), specs):
                 print(f"{pane_id}  {name}")
         elif args.cmd == "split":
             anchor = resolve(args.target, args.all)
@@ -612,8 +626,9 @@ def main() -> int:
             new_id = split(anchor.id, args.where)
             if args.tag:
                 tag_pane(new_id, args.tag)
-            if args.run:
-                type_text(new_id, runnable(args.run), enter=True)
+            line = in_dir(args.cwd, args.run or "")
+            if line:
+                type_text(new_id, runnable(line), enter=True)
             print(new_id)
         elif args.cmd == "tag":
             tag_pane(resolve(args.target, args.all).id, args.name)

@@ -25,6 +25,12 @@ iTerm): `map` and `list` show it, names resolve in it, `tab` opens there. Add `-
 every window. A pane id works anywhere. A name found only in another window is refused with a
 hint to add `--all`, so you never act on a pane in someone else's window by accident.
 
+## New panes start where you are
+
+`tab` and `split` first type `cd <the directory iterm-swarm was run from>` in each new pane, and
+run its CMD only if that `cd` worked (`cd … && CMD`). `--cwd DIR` starts it elsewhere; `--cwd ''`
+leaves it where the shell starts (usually home).
+
 ## See the space first: `map`
 
 ```
@@ -65,8 +71,8 @@ address your own panes by tag. Titles change as programs run; tags and ids do no
 ```sh
 iterm-swarm map [--all] [--json] [--width N]                # tabs drawn to scale, sizes, free room
 iterm-swarm list [--all] [--json]                           # window, tab, pane id, size, tty, tag, title
-iterm-swarm tab [--window current|new|<id>] [--layout auto|wide|tall] [--color C] --pane NAME=CMD [--pane NAME=CMD ...]
-iterm-swarm split TARGET [--beside|--below] [--tag NAME] [--run CMD]
+iterm-swarm tab [--window current|new|<id>] [--layout auto|wide|tall] [--color C] [--cwd DIR] --pane NAME=CMD [--pane NAME=CMD ...]
+iterm-swarm split TARGET [--beside|--below] [--tag NAME] [--run CMD] [--cwd DIR]
 iterm-swarm color TARGET red|orange|yellow|green|teal|blue|purple|pink|gray|#rrggbb|reset [--pane]
 iterm-swarm tag TARGET NAME
 iterm-swarm send TARGET TEXT [--no-enter]
@@ -112,9 +118,10 @@ program with `tab` or `split`, giving its whole launch command (and an agent's f
 CMD:
 
 ```sh
-iterm-swarm tab --pane "server=cd ~/app && npm run dev" \
-                --pane "reviewer=cd ~/app && claude 'Review the open diff.'"
-iterm-swarm split reviewer --tag tests --run "cd ~/app && npm test -- --watch"
+cd ~/app
+iterm-swarm tab --pane "server=npm run dev" \
+                --pane "reviewer=claude 'Review the open diff.'"
+iterm-swarm split reviewer --tag tests --run "npm test -- --watch"
 ```
 
 A project that starts a fixed set of agents keeps that list, their commands and prompts in its
@@ -144,4 +151,3 @@ spelling), or output the command computes (`echo DONE-$((1+1))`, then wait for `
   over positions closes the wrong panes.
 - **Do not test AppleScript with `osascript -e`.** It runs the script. Compile-check with
   `osacompile -o /dev/null file.applescript`.
-- Panes this tool opens run a login shell in the user's home directory; put `cd <dir> &&` in CMD.
